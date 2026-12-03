@@ -247,6 +247,11 @@ class Rollback:
 
 
 @dataclass
+class Analyze:
+    table: str | None = None  # None = todas las tablas
+
+
+@dataclass
 class Explain:
     statement: Any
     analyze: bool = False
@@ -341,6 +346,8 @@ class Parser:
                 self.expect_kw("EXISTS")
                 if_exists = True
             return DropTable(self.ident("el nombre de la tabla"), if_exists)
+        if self.accept_kw("ANALYZE"):
+            return Analyze(self.ident("el nombre de la tabla") if self.tok.kind == "id" else None)
         if self.accept_kw("BEGIN"):
             self.accept_kw("TRANSACTION")
             return Begin()

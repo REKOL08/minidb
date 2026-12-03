@@ -22,6 +22,7 @@ import bisect
 import struct
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 from .codec import decode, encode, sort_key
 from .pager import PAGE_SIZE, Pager
@@ -35,6 +36,12 @@ MERGE_FILL = PAGE_SIZE // 2  # por debajo de este llenado un nodo intenta fusion
 
 class DuplicateKeyError(KeyError):
     pass
+
+
+@lru_cache(maxsize=1 << 16)
+def _encoded_len(key: tuple) -> int:
+    # Seguro aunque (1,) == (1.0,) == (True,) compartan entrada: enteros y reales ocupan lo mismo (9 bytes).
+    return len(encode(key))
 
 
 @dataclass
@@ -53,9 +60,9 @@ class Node:
         total = _HEAD.size
         if self.is_leaf:
             for k, v in zip(self.keys, self.values):
-                total += len(encode(k)) + 2 + len(v)
+                total += _encoded_len(k) + 2 + len(v)
         else:
-            total += sum(len(encode(k)) + 4 for k in self.keys)
+            total += sum(_encoded_len(k) + 4 for k in self.keys)
         return total
 
     def to_page(self) -> bytes:
@@ -343,7 +350,7 @@ class BTree:
         else:
             keys, values, children = left.keys + [parent.keys[li]] + right.keys, [], left.children + right.children
         # No cabe: se reparten las entradas para que cada lado quede con la mitad de los bytes.
-        sizes = [len(encode(k)) + (2 + len(v) if left.is_leaf else 4) for k, v in zip(keys, values or keys)]
+        sizes = [_encoded_len(k) + (2 + len(v) if left.is_leaf else 4) for k, v in zip(keys, values or keys)]
         half, acc, m = sum(sizes) / 2, 0, 0
         while m < len(keys) - 1 and acc + sizes[m] <= half:
             acc += sizes[m]
