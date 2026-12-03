@@ -24,3 +24,17 @@ jobs:
       - run: ruff check .
       - run: pytest --cov=minidb --cov-report=term-missing
 
+
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install .
+      - name: Probar la CLI instalada
+        run: |
+          minidb demo.db -c "CREATE TABLE p (id INTEGER PRIMARY KEY, ciudad TEXT); INSERT INTO p (ciudad) VALUES ('Cali'), ('Pasto');"
+          minidb demo.db -c "EXPLAIN ANALYZE SELECT * FROM p WHERE ciudad = 'Cali';"
+          printf '.tablas\n.arbol p\nSELECT COUNT(*) FROM p;\n' | minidb demo.db
