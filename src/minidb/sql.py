@@ -142,6 +142,33 @@ class Func:
     distinct: bool = False
 
 
+@dataclass(eq=False)
+class Subquery:
+    """Un SELECT dentro de una expresión. ``mode``: scalar, in o exists.
+
+    minidb solo admite subconsultas no correlacionadas: el motor las ejecuta una vez antes de la consulta
+    externa y guarda aquí su resultado (``value``).
+    """
+
+    select: Any
+    text: str
+    mode: str = "scalar"
+    value: Any = None
+    done: bool = False
+
+
+@dataclass(eq=False)
+class InSubquery:
+    expr: Any
+    sub: Subquery
+    negated: bool = False
+
+
+@dataclass(eq=False)
+class Exists:
+    sub: Subquery
+
+
 AGGREGATES = {"COUNT", "SUM", "AVG", "MIN", "MAX"}
 
 
@@ -573,6 +600,8 @@ class Parser:
             return Between(left, low, self.additive(), neg)
         if self.accept_kw("IN"):
             self.expect_op("(")
+            if self.at_kw("SELECT"):
+                return InSubquery(left, self.subquery("in"), neg)
             items = [self.expr()]
             while self.accept_op(","):
                 items.append(self.expr())
@@ -622,7 +651,12 @@ class Parser:
         if self.accept_op("?"):
             self.params += 1
             return Param(self.params - 1)
+        if self.accept_kw("EXISTS"):
+            self.expect_op("(")
+            return Exists(self.subquery("exists"))
         if self.accept_op("("):
+            if self.at_kw("SELECT"):
+                return self.subquery("scalar")
             e = self.expr()
             self.expect_op(")")
             return e
@@ -634,6 +668,14 @@ class Parser:
                 return Col(t.value, self.ident("una columna"))
             return Col(None, t.value)
         raise self.error("Se esperaba una expresión")
+
+    def subquery(self, mode: str) -> Subquery:
+        """Lee ``SELECT ... )`` (el paréntesis de apertura ya se consumió)."""
+        start = self.tok.pos
+        select = self.select()
+        end = self.tok.pos
+        self.expect_op(")")
+        return Subquery(select, " ".join(self.sql[start:end].split()), mode)
 
     def function(self, name: str) -> Func:
         if self.accept_op("*"):
@@ -686,6 +728,12 @@ def expr_sql(e) -> str:
         return f"{expr_sql(e.expr)} {'NOT ' if e.negated else ''}IN ({', '.join(expr_sql(i) for i in e.items)})"
     if isinstance(e, Like):
         return f"{expr_sql(e.expr)} {'NOT ' if e.negated else ''}LIKE {expr_sql(e.pattern)}"
+    if isinstance(e, Subquery):
+        return f"({e.text})"
+    if isinstance(e, InSubquery):
+        return f"{expr_sql(e.expr)} {'NOT ' if e.negated else ''}IN ({e.sub.text})"
+    if isinstance(e, Exists):
+        return f"EXISTS ({e.sub.text})"
     if isinstance(e, Func):
         inner = "*" if e.star else ("DISTINCT " if e.distinct else "") + ", ".join(expr_sql(a) for a in e.args)
         return f"{e.name}({inner})"

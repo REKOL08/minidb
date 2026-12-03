@@ -34,10 +34,12 @@ from .sql import (
     CreateTable,
     Delete,
     DropTable,
+    Exists,
     Explain,
     Func,
     InList,
     Insert,
+    InSubquery,
     IsNull,
     Like,
     Lit,
@@ -45,6 +47,7 @@ from .sql import (
     Rollback,
     Select,
     SQLError,
+    Subquery,
     Unary,
     Update,
     expr_sql,
@@ -100,6 +103,7 @@ class Step:
     reason: str = ""
     suggestion: str | None = None
     table_rows: int | None = None
+    level: int = 0  # 1 para los pasos de una subconsulta
     estimate: int | None = None  # filas que el planificador espera leer (solo con ANALYZE)
     cost: int | None = None  # páginas que espera leer (solo con ANALYZE)
 
@@ -291,6 +295,21 @@ class Evaluator:
             return int(bool(_like_regex(str(p)).fullmatch(str(v))) != e.negated)
         if isinstance(e, Func):
             return self.func(e, row)
+        if isinstance(e, Subquery):
+            return e.value
+        if isinstance(e, InSubquery):
+            v = self.ev(e.expr, row)
+            if v is None:
+                return None
+            saw_null = False
+            for item in e.sub.value:
+                r = _compare("=", v, item)
+                if r:
+                    return int(not e.negated)
+                saw_null |= r is None
+            return None if saw_null else int(e.negated)
+        if isinstance(e, Exists):
+            return int(e.sub.value)
         raise SQLError(f"Expresión no soportada: {e!r}")  # pragma: no cover
 
     @staticmethod
@@ -372,6 +391,12 @@ def walk(e) -> Iterator:
     elif isinstance(e, Func):
         for a in e.args:
             yield from walk(a)
+    elif isinstance(e, InSubquery):
+        yield from walk(e.expr)
+        yield e.sub
+    elif isinstance(e, Exists):
+        yield e.sub
+    # Una Subquery no se recorre por dentro: sus columnas pertenecen a su propia consulta.
 
 
 def is_constant(e) -> bool:
@@ -540,6 +565,54 @@ class Database:
 
     # ------------------------------------------------------------------ despacho
     def _dispatch(self, stmt, params: tuple) -> Result:
+        target = stmt.statement if isinstance(stmt, Explain) and not stmt.analyze else stmt
+        if isinstance(target, (Select, Insert, Update, Delete)):
+            sub_plan = self._subqueries(target, params)
+            result = self._dispatch_stmt(stmt, params)
+            result.plan = sub_plan + result.plan
+            return result
+        return self._dispatch_stmt(stmt, params)
+
+    def _subqueries(self, stmt, params: tuple) -> list[Step]:
+        """Ejecuta una vez, antes de la sentencia, cada subconsulta (no correlacionada) que contiene."""
+        plan: list[Step] = []
+        for node in _stmt_nodes(stmt, deep=False):
+            if isinstance(node, Subquery) and not node.done:
+                self._run_subquery(node, params, plan)
+        return plan
+
+    def _run_subquery(self, sub: Subquery, params: tuple, plan: list[Step]) -> None:
+        inner_plan = self._subqueries(sub.select, params)
+        try:
+            steps, rows, columns = self._prepare_select(sub.select, params)
+            rows = list(itertools.islice(rows, 1)) if sub.mode == "exists" else list(rows)
+        except SQLError as exc:
+            msg = str(exc)
+            if msg.startswith(("Columna desconocida", "Tabla o alias desconocido")):
+                msg += ("\n(en la subconsulta «" + sub.text + "»; minidb aún no admite subconsultas correlacionadas, "
+                        "que usan columnas de la consulta externa)")
+            raise SQLError(msg) from None
+        if sub.mode != "exists" and len(columns) != 1:
+            raise SQLError(f"La subconsulta «{sub.text}» debe devolver una sola columna y devuelve {len(columns)}")
+        if sub.mode == "scalar":
+            if len(rows) > 1:
+                raise SQLError(f"La subconsulta escalar «{sub.text}» devolvió {len(rows)} filas; debe devolver como máximo una")
+            sub.value = rows[0][0] if rows else None
+            got = f"devolvió {sub.value!r}" if rows else "no devolvió filas (vale NULL)"
+        elif sub.mode == "in":
+            sub.value = [r[0] for r in rows]
+            got = f"devolvió {len(rows)} valor{'es' * (len(rows) != 1)} para comparar"
+        else:
+            sub.value = bool(rows)
+            got = "encontró al menos una fila (se detuvo en la primera)" if rows else "no encontró filas"
+        sub.done = True
+        plan.append(Step("subquery", condition=sub.text,
+                         reason=f"no depende de las filas de la consulta externa, así que se ejecuta una sola vez antes; {got}"))
+        for st in inner_plan + steps:
+            st.level += 1
+            plan.append(st)
+
+    def _dispatch_stmt(self, stmt, params: tuple) -> Result:
         if isinstance(stmt, Select):
             return self._select(stmt, params)
         if isinstance(stmt, Insert):
@@ -846,12 +919,13 @@ class Database:
                 if _fits(table.columns[col], lo) and _fits(table.columns[col], hi):
                     low.setdefault(col, ((lo, True), text))
                     high.setdefault(col, ((hi, True), text))
-            elif isinstance(c, InList) and not c.negated:
+            elif isinstance(c, (InList, InSubquery)) and not c.negated:
                 col = column_of(c.expr)
-                if col is None or not all(is_constant(i) for i in c.items):
+                if col is None or (isinstance(c, InList) and not all(is_constant(i) for i in c.items)):
                     continue
                 mentioned.append(col)
-                vals = [ev.ev(i, ()) for i in c.items]
+                vals = [ev.ev(i, ()) for i in c.items] if isinstance(c, InList) else list(c.sub.value)
+                vals = [v for v in vals if v is not None]  # un NULL de la lista nunca es igual a nada
                 if all(_fits(table.columns[col], v) for v in vals):
                     ins.setdefault(col, (vals, text))
             else:
@@ -1329,10 +1403,17 @@ def _sort(rows: list, order: list) -> list:
     return rows
 
 
-def _stmt_nodes(stmt) -> Iterator:
-    """Todos los nodos de expresión de una sentencia (para contar y numerar parámetros)."""
+def _stmt_nodes(stmt, deep: bool = True) -> Iterator:
+    """Todos los nodos de expresión de una sentencia. Con ``deep`` entra también en las subconsultas."""
+    for node in _shallow_nodes(stmt):
+        yield node
+        if deep and isinstance(node, Subquery):
+            yield from _stmt_nodes(node.select)
+
+
+def _shallow_nodes(stmt) -> Iterator:
     if isinstance(stmt, Explain):
-        yield from _stmt_nodes(stmt.statement)
+        yield from _shallow_nodes(stmt.statement)
     elif isinstance(stmt, Insert):
         for row in stmt.rows:
             for e in row:

@@ -43,6 +43,7 @@ def _title(step: Step) -> str:
         "update": f"Actualización de {named}",
         "delete": f"Borrado en {named}",
         "no_table": "Cálculo sin leer tablas",
+        "subquery": f"Subconsulta ({step.condition})",
     }
     return titles.get(step.kind, step.kind)
 
@@ -56,11 +57,12 @@ def narrate(result: Result) -> str:
     lines = ["Plan elegido:"]
     suggestions = []
     for i, step in enumerate(result.plan, start=1):
-        lines.append(f"  {i}. {_title(step)}")
+        pad = "     " * step.level
+        lines.append(f"  {pad}{i}. {_title(step)}")
         if step.reason and step.kind not in ("filter",):
-            lines.append(f"     Por qué: {step.reason}.")
+            lines.append(f"     {pad}Por qué: {step.reason}.")
         if step.estimate is not None:
-            lines.append(f"     Estimación: ~{_plural(step.estimate, 'fila')} y ~{_plural(step.cost or 0, 'página')}.")
+            lines.append(f"     {pad}Estimación: ~{_plural(step.estimate, 'fila')} y ~{_plural(step.cost or 0, 'página')}.")
         if step.suggestion:
             suggestions.append(step)
 
@@ -91,7 +93,7 @@ def narrate(result: Result) -> str:
                 hecho = f"y se devolvieron {result.rowcount}"
             verbo = "Se examinó" if result.rows_examined == 1 else "Se examinaron"
             lines.append(f"  • {verbo} {_plural(result.rows_examined, 'fila')}{de} {hecho}.")
-            estimated = [st for st in result.plan if st.kind in ACCESS and st.estimate is not None]
+            estimated = [st for st in result.plan if st.kind in ACCESS and st.estimate is not None and not st.level]
             if estimated and len([st for st in result.plan if st.kind in ACCESS]) == 1:
                 est = estimated[0].estimate
                 lines.append(f"  • Estimado frente a real: el planificador esperaba ~{_plural(est, 'fila')} y se "
