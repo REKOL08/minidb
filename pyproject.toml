@@ -3,19 +3,36 @@ requires = ["hatchling>=1.33.0"]
 build-backend = "hatchling.build"
 
 [project]
-name = "minidb"
+# En PyPI el nombre "minidb" pertenece a otro proyecto: el paquete se publica como "minidb-explica",
+# pero se sigue importando como `minidb` y el comando sigue siendo `minidb`.
+name = "minidb-explica"
 version = "0.1.0"
-description = "Motor de base de datos relacional escrito desde cero: árbol B+, páginas, WAL, SQL y un modo que explica cada consulta."
-readme = "README.md"
+description = "Base de datos relacional escrita desde cero en Python que explica en español cada consulta: árbol B+, páginas de 4 KB, WAL y SQL."
+readme = { file = "README.md", content-type = "text/markdown" }
 license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [{ name = "REKOL08" }]
-keywords = ["database", "b-plus-tree", "sql", "wal", "storage-engine", "education", "query-planner"]
+keywords = [
+  "database", "relational-database", "sql", "b-plus-tree", "wal", "storage-engine", "query-planner",
+  "explain", "education", "spanish", "base-de-datos",
+]
 classifiers = [
-  "Programming Language :: Python :: 3",
-  "Topic :: Database",
-  "Topic :: Education",
+  "Development Status :: 3 - Alpha",
   "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Education",
+  "Natural Language :: Spanish",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Database",
+  "Topic :: Database :: Database Engines/Servers",
+  "Topic :: Education",
 ]
 dependencies = []
 
@@ -27,10 +44,16 @@ minidb = "minidb.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/REKOL08/minidb"
+Documentation = "https://github.com/REKOL08/minidb#readme"
+Repository = "https://github.com/REKOL08/minidb"
 Issues = "https://github.com/REKOL08/minidb/issues"
+Changelog = "https://github.com/REKOL08/minidb/releases"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/minidb"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/minidb", "tests", "README.md", "LICENSE", "pyproject.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

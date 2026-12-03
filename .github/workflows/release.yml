@@ -1,25 +1,82 @@
 name: Release
 
+# Se dispara al publicar una release en GitHub. También se puede lanzar a mano (Actions → Release →
+# Run workflow) con una etiqueta ya publicada, por ejemplo para subir a PyPI una versión anterior.
 on:
-  push:
-    tags: ["v*"]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Etiqueta ya publicada (por ejemplo v0.2.0)"
+        required: true
 
 permissions:
   contents: read
 
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
 jobs:
   build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install build
+      - run: pip install build twine
       - run: python -m build
-      - name: Adjuntar paquetes al release
+      - run: twine check --strict dist/*
+      - name: La versión del paquete coincide con la etiqueta
+        run: |
+          version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::pyproject.toml dice $version y la etiqueta es $TAG"
+            exit 1
+          fi
+      - name: Probar la rueda instalada
+        run: |
+          python -m venv /tmp/prueba
+          /tmp/prueba/bin/pip install dist/*.whl
+          /tmp/prueba/bin/minidb -c "SELECT 1 + 1;"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+
+  adjuntar:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # solo para subir los archivos a la release
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - name: Adjuntar paquetes a la release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
+        run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+
+  pypi:
+    # Trusted Publishing (OIDC): no hay tokens guardados. Solo corre cuando la variable del repositorio
+    # PYPI_PUBLICAR vale "true", es decir, después de configurar el Trusted Publisher en PyPI.
+    needs: build
+    if: vars.PYPI_PUBLICAR == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/minidb-explica
+    permissions:
+      id-token: write  # solo este job puede pedir el token OIDC
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
