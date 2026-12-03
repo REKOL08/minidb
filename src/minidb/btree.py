@@ -109,7 +109,12 @@ class BTree:
     # ------------------------------------------------------------------ E/S de nodos
     def _load(self, page_no: int) -> Node:
         self.pager.stats.nodes_visited += 1
-        return Node.from_page(self.pager.read(page_no))
+        page = self.pager.read(page_no)  # cuenta la lectura (disco o caché) aunque el nodo ya esté decodificado
+        node = self.pager.nodes.get(page_no)
+        if node is None:
+            node = Node.from_page(page)
+            self.pager.nodes[page_no] = node
+        return node
 
     def _store(self, page_no: int, node: Node) -> None:
         self.pager.write(page_no, node.to_page())
@@ -171,6 +176,23 @@ class BTree:
             node = self._load(node.children[0])
             h += 1
         return h
+
+    def shape(self) -> dict:
+        """Forma del árbol: altura, hojas, nodos internos, entradas y llenado promedio de las páginas."""
+        stats = {"height": self.height(), "leaves": 0, "internal": 0, "entries": 0}
+        used = 0
+        pending = [self.root]
+        while pending:
+            node = self._load(pending.pop())
+            used += node.size()
+            if node.is_leaf:
+                stats["leaves"] += 1
+                stats["entries"] += len(node.keys)
+            else:
+                stats["internal"] += 1
+                pending.extend(node.children)
+        stats["fill"] = 100 * used / ((stats["leaves"] + stats["internal"]) * PAGE_SIZE)
+        return stats
 
     # ------------------------------------------------------------------ inserción
     def insert(self, key: tuple, value: bytes, replace: bool = False) -> None:
