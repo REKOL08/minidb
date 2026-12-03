@@ -143,6 +143,14 @@ class Pager:
         self._dirty.clear()
         self._load_header()
 
+    def reload(self) -> None:
+        """Olvida la caché y vuelve a leer el encabezado (tras una recuperación)."""
+        self._cache.clear()
+        self._dirty.clear()
+        self._load_header()
+
     def close(self) -> None:
+        if self.wal is not None:
+            self.wal.close()
         if not self.file.closed:
             self.file.close()
