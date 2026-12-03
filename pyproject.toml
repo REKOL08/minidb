@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "minidb"
+version = "0.1.0"
+description = "Motor de base de datos relacional escrito desde cero: árbol B+, páginas, WAL, SQL y un modo que explica cada consulta."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [{ name = "REKOL08" }]
+keywords = ["database", "b-plus-tree", "sql", "wal", "storage-engine", "education", "query-planner"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Topic :: Database",
+  "Topic :: Education",
+  "Environment :: Console",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-cov>=5", "ruff>=0.6"]
+
+[project.scripts]
+minidb = "minidb.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/REKOL08/minidb"
+Issues = "https://github.com/REKOL08/minidb/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/minidb"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 130
+target-version = "py310"
