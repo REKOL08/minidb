@@ -109,7 +109,12 @@ class BTree:
     # ------------------------------------------------------------------ E/S de nodos
     def _load(self, page_no: int) -> Node:
         self.pager.stats.nodes_visited += 1
-        return Node.from_page(self.pager.read(page_no))
+        page = self.pager.read(page_no)  # cuenta la lectura (disco o caché) aunque el nodo ya esté decodificado
+        node = self.pager.nodes.get(page_no)
+        if node is None:
+            node = Node.from_page(page)
+            self.pager.nodes[page_no] = node
+        return node
 
     def _store(self, page_no: int, node: Node) -> None:
         self.pager.write(page_no, node.to_page())
