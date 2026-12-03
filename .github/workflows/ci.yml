@@ -38,3 +38,14 @@ jobs:
           minidb demo.db -c "CREATE TABLE p (id INTEGER PRIMARY KEY, ciudad TEXT); INSERT INTO p (ciudad) VALUES ('Cali'), ('Pasto');"
           minidb demo.db -c "EXPLAIN ANALYZE SELECT * FROM p WHERE ciudad = 'Cali';"
           printf '.tablas\n.arbol p\nSELECT COUNT(*) FROM p;\n' | minidb demo.db
+
+  paquete:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install build twine
+      - run: python -m build
+      - run: twine check --strict dist/*
