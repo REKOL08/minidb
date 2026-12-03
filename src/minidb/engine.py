@@ -48,6 +48,7 @@ from .sql import (
     expr_sql,
     parse,
 )
+from .wal import WAL
 
 
 # ---------------------------------------------------------------------- catálogo
@@ -417,7 +418,15 @@ class Database:
         self._examined = 0
 
     def _open_storage(self) -> None:
-        """Gancho para conectar el registro WAL (ver storage)."""
+        """Conecta el registro WAL y rehace las transacciones que quedaron confirmadas solo en él."""
+        self.recovered = (0, 0)
+        if self.pager.path == ":memory:":
+            return
+        wal = WAL(self.pager.path + "-wal")
+        self.recovered = wal.recover(self.pager.file)
+        if self.recovered[1]:
+            self.pager.reload()
+        self.pager.wal = wal
 
     # ------------------------------------------------------------------ API pública
     def execute(self, sql: str, params: tuple | list = ()) -> Result:
