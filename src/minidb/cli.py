@@ -130,8 +130,9 @@ class Shell:
         for label, root in trees:
             s = BTree(self.db.pager, root).shape()
             internos = f"{s['internal']} nodo{'s' * (s['internal'] != 1)} interno{'s' * (s['internal'] != 1)}"
+            ovf = f", {s['overflow']} página{'s' * (s['overflow'] != 1)} de desbordamiento" if s["overflow"] else ""
             self.say(f"{label}: altura {s['height']}, {s['leaves']} hoja{'s' * (s['leaves'] != 1)}, {internos}, "
-                     f"{s['entries']} entradas, páginas llenas al {s['fill']:.0f} % en promedio")
+                     f"{s['entries']} entradas, páginas llenas al {s['fill']:.0f} % en promedio{ovf}")
 
 
 def repl(shell: Shell, stdin: TextIO) -> None:

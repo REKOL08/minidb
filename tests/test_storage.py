@@ -102,10 +102,10 @@ def test_btree_prefijo_para_indices():
     assert len(list(tree.scan_prefix((None,)))) == 300
 
 
-def test_fila_demasiado_grande():
+def test_llave_demasiado_grande():
     tree = BTree.create(Pager())
-    with pytest.raises(ValueError, match="demasiado grande"):
-        tree.insert((1,), b"x" * PAGE_SIZE)
+    with pytest.raises(ValueError, match="llave es demasiado grande"):
+        tree.insert(("x" * PAGE_SIZE,), b"")
 
 
 def test_nodo_serializa():
