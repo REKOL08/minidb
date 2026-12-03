@@ -21,8 +21,10 @@ def test_persistencia_al_reabrir(tmp_path):
     with connect(f) as db:
         db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
         db.execute("CREATE INDEX idx_v ON t(v)")
+        db.execute("BEGIN")  # un solo commit: cada commit hace fsync, que en Windows es lento
         for i in range(300):
             db.execute("INSERT INTO t VALUES (?, ?)", (i, f"valor {i % 7}"))
+        db.execute("COMMIT")
     with connect(f) as db:
         assert db.query("SELECT COUNT(*) FROM t WHERE v = 'valor 3'") == [(43,)]
         assert db.execute("SELECT * FROM t WHERE v = 'valor 3'").plan[0].kind == "index_eq"
