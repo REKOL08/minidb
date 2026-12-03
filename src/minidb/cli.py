@@ -87,6 +87,8 @@ class Shell:
             for t in sorted(self.db.tables.values(), key=lambda t: t.name.lower()):
                 n_ix = len(t.indexes)
                 self.say(f"{t.name}  ({t.rows} fila{'s' * (t.rows != 1)}, {n_ix} índice{'s' * (n_ix != 1)})")
+            pg = self.db.pager
+            self.say(f"Archivo: {pg.page_count} páginas de 4 KB, {pg.free_count} libre{'s' * (pg.free_count != 1)} para reutilizar")
         elif cmd == ".esquema":
             names = args or sorted(self.db.tables)
             for name in names:

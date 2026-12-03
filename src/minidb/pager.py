@@ -2,6 +2,10 @@
 
 Política *no-steal*: las páginas modificadas quedan en memoria hasta el ``commit``. Así un ``rollback``
 solo tiene que descartarlas, y el archivo en disco nunca contiene cambios sin confirmar.
+
+Páginas libres: las páginas que se dejan de usar (una tabla eliminada, un nodo fusionado) forman una lista
+enlazada cuyo inicio está en el encabezado. ``allocate()`` toma de ahí antes de agrandar el archivo.
+Cada página libre guarda ``b"FREE"`` y el número de la siguiente.
 """
 
 from __future__ import annotations
@@ -15,7 +19,10 @@ from pathlib import Path
 
 PAGE_SIZE = 4096
 MAGIC = b"MINIDB01"
-_HEADER = struct.Struct("<8sII")  # magic, cantidad de páginas, página raíz del catálogo
+# magic, cantidad de páginas, raíz del catálogo, primera página libre, cantidad de páginas libres.
+# Los archivos de la v0.1 tienen ceros en los dos últimos campos: lista libre vacía.
+_HEADER = struct.Struct("<8sIIII")
+_FREE = struct.Struct("<4sI")
 
 
 @dataclass
@@ -53,6 +60,8 @@ class Pager:
         if nuevo:
             self.page_count = 1
             self.catalog_root = 0
+            self.free_head = 0
+            self.free_count = 0
             self.file.write(self._header_page())
             self.file.flush()
         else:
@@ -60,14 +69,14 @@ class Pager:
 
     # ------------------------------------------------------------------ encabezado
     def _header_page(self) -> bytes:
-        return _HEADER.pack(MAGIC, self.page_count, self.catalog_root).ljust(PAGE_SIZE, b"\0")
+        return _HEADER.pack(MAGIC, self.page_count, self.catalog_root, self.free_head, self.free_count).ljust(PAGE_SIZE, b"\0")
 
     def _load_header(self) -> None:
         self.file.seek(0)
         raw = self.file.read(PAGE_SIZE)
         if len(raw) < _HEADER.size:
             raise ValueError(f"{self.path} no es una base minidb (archivo truncado)")
-        magic, self.page_count, self.catalog_root = _HEADER.unpack_from(raw)
+        magic, self.page_count, self.catalog_root, self.free_head, self.free_count = _HEADER.unpack_from(raw)
         if magic != MAGIC:
             raise ValueError(f"{self.path} no es una base minidb")
 
@@ -101,11 +110,29 @@ class Pager:
         self._put(page_no, bytearray(data))
 
     def allocate(self) -> int:
-        page_no = self.page_count
-        self.page_count += 1
+        """Entrega una página en blanco: primero reutiliza una libre y solo si no hay agranda el archivo."""
+        if self.free_head:
+            page_no = self.free_head
+            tag, nxt = _FREE.unpack_from(self.read(page_no))
+            if tag != b"FREE":
+                raise ValueError(f"Lista de páginas libres dañada en la página {page_no}")
+            self.free_head = nxt
+            self.free_count -= 1
+        else:
+            page_no = self.page_count
+            self.page_count += 1
         self.write(page_no, bytes(PAGE_SIZE))
         self._write_header()
         return page_no
+
+    def free(self, page_no: int) -> None:
+        """Devuelve una página a la lista libre para que ``allocate()`` la reutilice."""
+        if not 0 < page_no < self.page_count:
+            raise IndexError(f"No se puede liberar la página {page_no}")
+        self.write(page_no, _FREE.pack(b"FREE", self.free_head).ljust(PAGE_SIZE, b"\0"))
+        self.free_head = page_no
+        self.free_count += 1
+        self._write_header()
 
     def _put(self, page_no: int, page: bytearray) -> None:
         self._cache[page_no] = page
