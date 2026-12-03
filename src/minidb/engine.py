@@ -431,17 +431,17 @@ class Database:
     # ------------------------------------------------------------------ API pública
     def execute(self, sql: str, params: tuple | list = ()) -> Result:
         """Ejecuta una o varias sentencias y devuelve el resultado de la última."""
+        results = self.execute_script(sql, params)
+        return results[-1] if results else Result(message="(sin sentencias)")
+
+    def execute_script(self, sql: str, params: tuple | list = ()) -> list[Result]:
+        """Ejecuta una o varias sentencias y devuelve el resultado de cada una."""
         stmts = parse(sql)
-        if not stmts:
-            return Result(message="(sin sentencias)")
         params = tuple(params)
         used = sum(1 for s in stmts for n in _stmt_nodes(s) if isinstance(n, Param))
         if used != len(params):
             raise SQLError(f"La consulta tiene {used} parámetros '?' y se entregaron {len(params)}")
-        result = Result()
-        for stmt in stmts:
-            result = self._run(stmt, params)
-        return result
+        return [self._run(stmt, params) for stmt in stmts]
 
     def query(self, sql: str, params: tuple | list = ()) -> list[tuple]:
         return self.execute(sql, params).rows
@@ -497,6 +497,7 @@ class Database:
         result.stats = self.pager.stats - before
         result.elapsed_ms = (time.perf_counter() - start) * 1000
         result.rows_examined = self._examined
+        result.statement = type(stmt).__name__
         return result
 
     def _commit(self) -> None:

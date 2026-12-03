@@ -172,6 +172,23 @@ class BTree:
             h += 1
         return h
 
+    def shape(self) -> dict:
+        """Forma del árbol: altura, hojas, nodos internos, entradas y llenado promedio de las páginas."""
+        stats = {"height": self.height(), "leaves": 0, "internal": 0, "entries": 0}
+        used = 0
+        pending = [self.root]
+        while pending:
+            node = self._load(pending.pop())
+            used += node.size()
+            if node.is_leaf:
+                stats["leaves"] += 1
+                stats["entries"] += len(node.keys)
+            else:
+                stats["internal"] += 1
+                pending.extend(node.children)
+        stats["fill"] = 100 * used / ((stats["leaves"] + stats["internal"]) * PAGE_SIZE)
+        return stats
+
     # ------------------------------------------------------------------ inserción
     def insert(self, key: tuple, value: bytes, replace: bool = False) -> None:
         if len(encode(key)) + len(value) + 2 > MAX_ENTRY:
