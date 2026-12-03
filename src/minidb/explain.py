@@ -92,8 +92,13 @@ def narrate(result: Result) -> str:
             returned = result.rowcount
             filtered = any(st.kind in ("filter", "join_scan") for st in result.plan)
             if filtered and result.rows_examined >= 100 and result.rows_examined > 10 * max(returned, 1):
-                lines.append(f"  • Ojo: se leyeron {result.rows_examined} filas para quedarse con {returned}. "
-                             "Es la señal típica de que falta un índice.")
+                if any(st.kind == "full_scan" for st in result.plan):
+                    lines.append(f"  • Ojo: se leyeron {result.rows_examined} filas para quedarse con {returned}. "
+                                 "Es la señal típica de que falta un índice.")
+                else:
+                    lines.append(f"  • Ojo: el índice devolvió {result.rows_examined} filas y solo {returned} pasaron el "
+                                 "filtro: es poco selectivo. Un índice compuesto con las otras columnas del WHERE "
+                                 "filtraría antes de leer la tabla.")
         lines.append(f"  • Tiempo: {result.elapsed_ms:.2f} ms.")
     else:
         lines.append("")

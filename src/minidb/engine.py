@@ -817,6 +817,13 @@ class Database:
 
         pk = table.pk
         by_first = {ix["columns"][0]: ix for ix in sorted(table.indexes, key=lambda ix: (not ix["unique"], len(ix["columns"])))}
+        best = None  # (columnas iniciales del índice fijadas por igualdades, índice)
+        for ix in table.indexes:
+            n = 0
+            while n < len(ix["columns"]) and ix["columns"][n] in eq:
+                n += 1
+            if n and (best is None or (n, ix["unique"]) > (best[0], best[1]["unique"])):
+                best = (n, ix)
         name = table.name
         step = Step("full_scan", name, alias if alias != name else None, table_rows=table.rows)
 
@@ -829,20 +836,21 @@ class Database:
             v, text = eq[pk]
             access = Access("pk_eq", keys=[(v,)], condition=text)
             step.reason = f"la condición «{text}» fija la llave primaria: basta bajar por el árbol B+ hasta una hoja"
-        elif (ix := next((by_first[c] for c in eq if c in by_first and by_first[c]["unique"]
-                          and len(by_first[c]["columns"]) == 1), None)) is not None:
-            v, text = eq[ix["columns"][0]]
-            access = Access("index_eq", ix, keys=[(v,)], condition=text)
+        elif best and best[1]["unique"] and best[0] == len(best[1]["columns"]):
+            ix, n = best[1], best[0]
+            v, text = self._prefix(ix, n, eq)
+            access = Access("index_eq", ix, keys=[v], condition=text)
             step.reason = f"el índice único «{ix['name']}» encuentra la fila de «{text}» sin recorrer la tabla"
         elif pk is not None and pk in ins:
             vals, text = ins[pk]
             access = Access("pk_in", keys=sorted({(v,) for v in vals}), condition=text)
             step.reason = f"«{text}» es una lista de valores de la llave primaria: una búsqueda en el árbol por cada uno"
-        elif (col := next((c for c in eq if c in by_first), None)) is not None:
-            ix = by_first[col]
-            v, text = eq[col]
-            access = Access("index_eq", ix, keys=[(v,)], condition=text)
-            step.reason = (f"el índice «{ix['name']}» empieza por «{table.col_name(col)}», que el WHERE compara con "
+        elif best:
+            ix, n = best[1], best[0]
+            v, text = self._prefix(ix, n, eq)
+            access = Access("index_eq", ix, keys=[v], condition=text)
+            cols = ", ".join(table.col_name(c) for c in ix["columns"][:n])
+            step.reason = (f"el índice «{ix['name']}» empieza por «{cols}», que el WHERE compara con "
                            f"igualdad en «{text}»")
         elif pk is not None and (pk in low or pk in high):
             text = ranged(pk)
@@ -869,6 +877,11 @@ class Database:
         step.condition = access.condition
         plan.append(step)
         return access
+
+    @staticmethod
+    def _prefix(ix: dict, n: int, eq: dict) -> tuple[tuple, str]:
+        cols = ix["columns"][:n]
+        return tuple(eq[c][0] for c in cols), " AND ".join(eq[c][1] for c in cols)
 
     def _fetch(self, table: Table, a: Access) -> Iterator[tuple[tuple, tuple]]:
         tree = BTree(self.pager, table.root)
