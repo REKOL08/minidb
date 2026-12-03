@@ -23,6 +23,7 @@ def test_explicacion_recorrido_completo_sugiere_indice(db):
     assert "Se examinaron 400 filas de las 400 que hay y se devolvieron 8" in texto
     assert "falta un índice" in texto
     assert "Sugerencia: CREATE INDEX idx_p_edad ON p(edad);" in texto
+    assert "bajaría 2 niveles del árbol" in texto
 
 
 def test_explicacion_con_indice(db):

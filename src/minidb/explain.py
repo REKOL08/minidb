@@ -109,6 +109,6 @@ def narrate(result: Result) -> str:
         rows = step.table_rows or 0
         niveles = max(1, math.ceil(math.log(max(rows, 2), 100)))
         lines.append(f"Sugerencia: {step.suggestion}")
-        lines.append(f"  Con ese índice el motor bajaría unos {niveles} nivel(es) del árbol en lugar de leer "
+        lines.append(f"  Con ese índice el motor bajaría {_plural(niveles, 'nivel', 'niveles')} del árbol en lugar de leer "
                      f"las {rows} filas de {step.table}.")
     return "\n".join(lines)

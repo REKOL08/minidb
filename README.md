@@ -35,7 +35,7 @@ Lo que pasó al ejecutarla:
   • Ojo: se leyeron 10000 filas para quedarse con 167. Es la señal típica de que falta un índice.
 
 Sugerencia: CREATE INDEX idx_personas_ciudad ON personas(ciudad);
-  Con ese índice el motor bajaría unos 2 nivel(es) del árbol en lugar de leer las 10000 filas de personas.
+  Con ese índice el motor bajaría 2 niveles del árbol en lugar de leer las 10000 filas de personas.
 ```
 
 Con el índice sugerido mejora, pero el motor advierte que todavía no basta:
