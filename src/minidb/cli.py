@@ -55,7 +55,8 @@ class Shell:
         try:
             results = self.db.execute_script(sql)
         except SQLError as exc:
-            self.say(f"Error: {exc}")
+            msg = str(exc)
+            self.say(msg if msg.startswith("Error") else f"Error: {msg}")
             return False
         for r in results:
             self.show(r)
