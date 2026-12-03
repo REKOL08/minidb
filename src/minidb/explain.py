@@ -59,6 +59,8 @@ def narrate(result: Result) -> str:
         lines.append(f"  {i}. {_title(step)}")
         if step.reason and step.kind not in ("filter",):
             lines.append(f"     Por qué: {step.reason}.")
+        if step.estimate is not None:
+            lines.append(f"     Estimación: ~{_plural(step.estimate, 'fila')} y ~{_plural(step.cost or 0, 'página')}.")
         if step.suggestion:
             suggestions.append(step)
 
@@ -89,16 +91,27 @@ def narrate(result: Result) -> str:
                 hecho = f"y se devolvieron {result.rowcount}"
             verbo = "Se examinó" if result.rows_examined == 1 else "Se examinaron"
             lines.append(f"  • {verbo} {_plural(result.rows_examined, 'fila')}{de} {hecho}.")
+            estimated = [st for st in result.plan if st.kind in ACCESS and st.estimate is not None]
+            if estimated and len([st for st in result.plan if st.kind in ACCESS]) == 1:
+                est = estimated[0].estimate
+                lines.append(f"  • Estimado frente a real: el planificador esperaba ~{_plural(est, 'fila')} y se "
+                             f"examinaron {result.rows_examined}.")
             returned = result.rowcount
             filtered = any(st.kind in ("filter", "join_scan") for st in result.plan)
             if filtered and result.rows_examined >= 100 and result.rows_examined > 10 * max(returned, 1):
-                if any(st.kind == "full_scan" for st in result.plan):
+                scans = [st for st in result.plan if st.kind == "full_scan"]
+                if scans and all(st.reason.startswith("según ANALYZE") for st in scans):
+                    pass  # el planificador eligió leer la tabla a propósito: ya explicó por qué
+                elif scans:
                     lines.append(f"  • Ojo: se leyeron {result.rows_examined} filas para quedarse con {returned}. "
                                  "Es la señal típica de que falta un índice.")
                 else:
                     lines.append(f"  • Ojo: el índice devolvió {result.rows_examined} filas y solo {returned} pasaron el "
                                  "filtro: es poco selectivo. Un índice compuesto con las otras columnas del WHERE "
                                  "filtraría antes de leer la tabla.")
+                    if not any(st.estimate is not None for st in result.plan):
+                        lines.append("  • Ejecute ANALYZE para que el planificador compare el costo del índice con el de "
+                                     "leer toda la tabla.")
         lines.append(f"  • Tiempo: {result.elapsed_ms:.2f} ms.")
     else:
         lines.append("")

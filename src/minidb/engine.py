@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 import re
 import time
 from collections.abc import Iterator
@@ -23,6 +24,7 @@ from .codec import decode, encode
 from .pager import Pager, Stats
 from .sql import (
     AGGREGATES,
+    Analyze,
     Begin,
     Between,
     Bin,
@@ -61,6 +63,8 @@ class Table:
     next_rowid: int = 1
     rows: int = 0
     indexes: list[dict] = field(default_factory=list)  # {"name", "columns": [pos], "unique", "root"}
+    # Estadísticas de ANALYZE: {"rows", "leaves", "height", "indexes": {nombre: {"height", "distinct", "min", "max"}}}
+    stats: dict | None = None
 
     def col_index(self, name: str) -> int | None:
         low = name.lower()
@@ -75,6 +79,8 @@ class Table:
     def to_json(self) -> bytes:
         data = {"name": self.name, "columns": self.columns, "pk": self.pk, "root": self.root,
                 "next_rowid": self.next_rowid, "rows": self.rows, "indexes": self.indexes}
+        if self.stats is not None:
+            data["stats"] = self.stats
         return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
 
     @classmethod
@@ -94,6 +100,8 @@ class Step:
     reason: str = ""
     suggestion: str | None = None
     table_rows: int | None = None
+    estimate: int | None = None  # filas que el planificador espera leer (solo con ANALYZE)
+    cost: int | None = None  # páginas que espera leer (solo con ANALYZE)
 
 
 @dataclass
@@ -546,6 +554,8 @@ class Database:
             return self._create_index(stmt)
         if isinstance(stmt, DropTable):
             return self._drop_table(stmt)
+        if isinstance(stmt, Analyze):
+            return self._analyze(stmt)
         if isinstance(stmt, Explain):
             if stmt.analyze:
                 inner = self._dispatch(stmt.statement, params)
@@ -610,6 +620,38 @@ class Database:
         for ix in table.indexes:
             freed += BTree(self.pager, ix["root"]).drop()
         return Result(message=f"Tabla {s.name} eliminada ({freed} página{'s' * (freed != 1)} quedan libres para reutilizarse)")
+
+    def _analyze(self, s: Analyze) -> Result:
+        """Guarda en el catálogo cuántas filas y valores distintos hay, para que el planificador estime costos."""
+        tables = [self.table(s.table)] if s.table else list(self.tables.values())
+        lines = []
+        for t in tables:
+            tree = BTree(self.pager, t.root)
+            shape = tree.shape()
+            stats = {"rows": shape["entries"], "leaves": shape["leaves"], "height": shape["height"], "indexes": {}}
+            for ix in t.indexes:
+                itree = BTree(self.pager, ix["root"])
+                width = len(ix["columns"])
+                distinct = [0] * width
+                last: tuple | None = None
+                lo = hi = None
+                for key, _ in itree.scan():
+                    first = key[0]
+                    if isinstance(first, (int, float)):
+                        lo = first if lo is None else min(lo, first)
+                        hi = first if hi is None else max(hi, first)
+                    for n in range(width):
+                        if last is None or key[:n + 1] != last[:n + 1]:
+                            distinct[n] += 1
+                    last = key
+                stats["indexes"][ix["name"]] = {"height": itree.height(), "distinct": distinct, "min": lo, "max": hi}
+                cols = ", ".join(t.col_name(c) for c in ix["columns"])
+                lines.append(f"  {t.name}.{ix['name']} ({cols}): {distinct[0]} valores distintos")
+            t.stats = stats
+            self._touch(t)
+            lines.insert(len(lines) - len(t.indexes), f"  {t.name}: {stats['rows']} filas en {stats['leaves']} hojas")
+        msg = "Estadísticas actualizadas:\n" + "\n".join(lines) if lines else "No hay tablas que analizar"
+        return Result(message=msg)
 
     # ------------------------------------------------------------------ filas e índices
     def _scan_table(self, table: Table) -> Iterator[tuple[tuple, tuple]]:
@@ -875,10 +917,51 @@ class Database:
                 if candidates:
                     cname = table.col_name(candidates[0])
                     step.suggestion = f"CREATE INDEX idx_{table.name}_{cname} ON {table.name}({cname});"
+        if table.stats and access.kind in ("index_eq", "index_range", "full_scan"):
+            access = self._by_cost(table, access, step, eq, low, high)
         step.kind = access.kind
         step.index = access.index["name"] if access.index else None
         step.condition = access.condition
         plan.append(step)
+        return access
+
+    def _by_cost(self, table: Table, access: Access, step: Step, eq: dict, low: dict, high: dict) -> Access:
+        """Con estadísticas de ANALYZE, compara el costo (páginas a leer) del índice con el de leer toda la tabla."""
+        st = table.stats
+        scale = table.rows / st["rows"] if st["rows"] else 1.0
+        rows = table.rows
+        full_cost = max(1, round(st["leaves"] * scale))
+        if access.kind == "full_scan":
+            step.estimate, step.cost = rows, full_cost
+            return access
+        ix = access.index
+        ist = st["indexes"].get(ix["name"])
+        if ist is None:  # índice creado después del último ANALYZE
+            return access
+        if access.kind == "index_eq":
+            n = len(access.keys[0])
+            if ix["unique"] and n == len(ix["columns"]):
+                est = 1.0
+            else:
+                est = rows / max(ist["distinct"][n - 1], 1)
+            what = f"«{access.condition}» devolvería ~{math.ceil(est)} de {rows} filas"
+        else:
+            fraction = 1 / 3  # sin datos, la regla clásica: un rango deja pasar un tercio
+            lo_v, hi_v = ist["min"], ist["max"]
+            if lo_v is not None and hi_v is not None and hi_v > lo_v:
+                a = access.low[0] if access.low else lo_v
+                b = access.high[0] if access.high else hi_v
+                fraction = min(max((min(b, hi_v) - max(a, lo_v)) / (hi_v - lo_v), 0.0), 1.0)
+            est = rows * fraction
+            what = f"el rango «{access.condition}» abarcaría ~{math.ceil(est)} de {rows} filas"
+        index_cost = ist["height"] + math.ceil(est) * st["height"]  # bajar por el índice y luego una búsqueda por fila
+        if index_cost > full_cost:
+            step.estimate, step.cost = rows, full_cost
+            step.reason = (f"según ANALYZE, {what}: usar el índice «{ix['name']}» costaría ~{index_cost} páginas "
+                           f"(una búsqueda en la tabla por cada fila) y recorrer la tabla completa cuesta ~{full_cost}")
+            return Access("full_scan", condition=None)
+        step.estimate, step.cost = math.ceil(est), index_cost
+        step.reason += f"; según ANALYZE, {what} (~{index_cost} páginas frente a ~{full_cost} de la tabla completa)"
         return access
 
     @staticmethod
