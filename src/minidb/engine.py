@@ -604,9 +604,12 @@ class Database:
             if s.if_exists:
                 return Result(message=f"La tabla {s.name} no existía")
             raise SQLError(f"La tabla {s.name!r} no existe")
-        del self.tables[s.name.lower()]
+        table = self.tables.pop(s.name.lower())
         self.catalog.delete((s.name.lower(),))
-        return Result(message=f"Tabla {s.name} eliminada (sus páginas quedan sin uso en el archivo)")
+        freed = BTree(self.pager, table.root).drop()
+        for ix in table.indexes:
+            freed += BTree(self.pager, ix["root"]).drop()
+        return Result(message=f"Tabla {s.name} eliminada ({freed} página{'s' * (freed != 1)} quedan libres para reutilizarse)")
 
     # ------------------------------------------------------------------ filas e índices
     def _scan_table(self, table: Table) -> Iterator[tuple[tuple, tuple]]:

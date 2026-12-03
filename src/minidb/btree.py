@@ -170,6 +170,24 @@ class BTree:
                 return
             yield k, v
 
+    def pages(self) -> list[int]:
+        """Todas las páginas del árbol (raíz incluida)."""
+        out, pending = [], [self.root]
+        while pending:
+            page_no = pending.pop()
+            out.append(page_no)
+            node = self._load(page_no)
+            if not node.is_leaf:
+                pending.extend(node.children)
+        return out
+
+    def drop(self) -> int:
+        """Libera todas las páginas del árbol. Devuelve cuántas quedaron libres."""
+        pages = self.pages()
+        for page_no in pages:
+            self.pager.free(page_no)
+        return len(pages)
+
     def height(self) -> int:
         h, node = 1, self._load(self.root)
         while not node.is_leaf:
