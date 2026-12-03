@@ -20,7 +20,7 @@ KEYWORDS = {
     "ORDER", "BY", "ASC", "DESC", "LIMIT", "OFFSET", "GROUP", "HAVING", "JOIN", "INNER", "LEFT", "OUTER", "ON",
     "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "CREATE", "TABLE", "INDEX", "UNIQUE", "PRIMARY",
     "KEY", "DROP", "IF", "EXISTS", "BEGIN", "COMMIT", "ROLLBACK", "TRANSACTION", "EXPLAIN", "ANALYZE", "TRUE",
-    "FALSE",
+    "FALSE", "REFERENCES", "FOREIGN",
 }
 
 TYPES = {"INTEGER": "INTEGER", "INT": "INTEGER", "BIGINT": "INTEGER", "BOOLEAN": "INTEGER", "REAL": "REAL",
@@ -180,6 +180,7 @@ class ColumnDef:
     primary_key: bool = False
     not_null: bool = False
     unique: bool = False
+    references: tuple[str, str | None] | None = None  # (tabla, columna); columna None = su llave primaria
 
 
 @dataclass
@@ -405,6 +406,7 @@ class Parser:
         self.expect_op("(")
         columns: list[ColumnDef] = []
         table_pk: list[str] = []
+        table_fk: list[tuple[str, tuple]] = []
         while True:
             if self.accept_kw("PRIMARY"):
                 self.expect_kw("KEY")
@@ -413,11 +415,25 @@ class Parser:
                 if self.at_op(","):
                     raise self.error("minidb solo admite llaves primarias de una columna")
                 self.expect_op(")")
+            elif self.accept_kw("FOREIGN"):
+                self.expect_kw("KEY")
+                self.expect_op("(")
+                fk_col = self.ident("una columna")
+                if self.at_op(","):
+                    raise self.error("minidb solo admite claves foráneas de una columna")
+                self.expect_op(")")
+                self.expect_kw("REFERENCES")
+                table_fk.append((fk_col, self.reference()))
             else:
                 columns.append(self.column_def())
             if not self.accept_op(","):
                 break
         self.expect_op(")")
+        for fk_col, ref in table_fk:
+            match = [c for c in columns if c.name.lower() == fk_col.lower()]
+            if not match:
+                raise SQLError(f"La clave foránea usa la columna desconocida {fk_col!r}")
+            match[0].references = ref
         for pk in table_pk:
             match = [c for c in columns if c.name.lower() == pk.lower()]
             if not match:
@@ -453,8 +469,21 @@ class Parser:
                 col.unique = True
             elif self.accept_kw("NULL"):
                 pass
+            elif self.accept_kw("REFERENCES"):
+                col.references = self.reference()
             else:
                 return col
+
+    def reference(self) -> tuple[str, str | None]:
+        """``tabla`` o ``tabla(columna)`` después de REFERENCES."""
+        table = self.ident("el nombre de la tabla referenciada")
+        column = None
+        if self.accept_op("("):
+            column = self.ident("la columna referenciada")
+            if self.at_op(","):
+                raise self.error("minidb solo admite claves foráneas de una columna")
+            self.expect_op(")")
+        return table, column
 
     def insert(self) -> Insert:
         self.expect_kw("INTO")

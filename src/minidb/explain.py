@@ -44,6 +44,7 @@ def _title(step: Step) -> str:
         "delete": f"Borrado en {named}",
         "no_table": "Cálculo sin leer tablas",
         "subquery": f"Subconsulta ({step.condition})",
+        "fk_check": f"Verificación de claves foráneas de {named}",
     }
     return titles.get(step.kind, step.kind)
 
@@ -86,8 +87,9 @@ def narrate(result: Result) -> str:
         total = sum(st.table_rows or 0 for st in result.plan if st.kind in ACCESS or st.kind.startswith("join"))
         if any(st.kind in ACCESS for st in result.plan):
             de = f" de las {total} que hay" if total else ""
-            if result.plan[-1].kind in ("insert", "update", "delete"):
-                hecho = f"y se modificaron {result.rowcount}" if result.plan[-1].kind != "delete" else \
+            dml = next((st.kind for st in reversed(result.plan) if st.kind in ("insert", "update", "delete")), None)
+            if dml:
+                hecho = f"y se modificaron {result.rowcount}" if dml != "delete" else \
                     f"y se borraron {result.rowcount}"
             else:
                 hecho = f"y se devolvieron {result.rowcount}"

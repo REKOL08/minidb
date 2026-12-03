@@ -449,6 +449,7 @@ class Database:
         self.in_transaction = False
         self._dirty_tables: set[str] = set()
         self._examined = 0
+        self._fk_checks = 0
 
     def _open_storage(self) -> None:
         """Conecta el registro WAL y rehace las transacciones que quedaron confirmadas solo en él."""
@@ -495,6 +496,7 @@ class Database:
         before = self.pager.stats.copy()
         start = time.perf_counter()
         self._examined = 0
+        self._fk_checks = 0
         try:
             if isinstance(stmt, Begin):
                 if self.in_transaction:
@@ -649,8 +651,11 @@ class Database:
         pks = [i for i, c in enumerate(s.columns) if c.primary_key]
         if len(pks) > 1:
             raise SQLError("Solo se admite una columna como llave primaria")
-        tree = BTree.create(self.pager)
         cols = [{"name": c.name, "type": c.type, "not_null": c.not_null or c.primary_key} for c in s.columns]
+        for c, col in zip(s.columns, cols):
+            if c.references:
+                col["references"] = self._check_reference(s, c, pks)
+        tree = BTree.create(self.pager)
         table = Table(s.name, cols, pks[0] if pks else None, tree.root)
         self.tables[s.name.lower()] = table
         self._touch(table)
@@ -658,6 +663,89 @@ class Database:
             if c.unique and not c.primary_key:
                 self._build_index(table, f"{s.name}_{c.name}_unico", [i], unique=True)
         return Result(message=f"Tabla {s.name} creada")
+
+    def _check_reference(self, s: CreateTable, c, pks: list[int]) -> dict:
+        """Valida ``REFERENCES tabla(columna)``: la columna referida debe ser PRIMARY KEY o UNIQUE y del mismo tipo."""
+        ref_table, ref_col = c.references
+        if ref_table.lower() == s.name.lower():  # se refiere a sí misma
+            names = [x.name for x in s.columns]
+            types = [x.type for x in s.columns]
+            pk = pks[0] if pks else None
+            unique = {i for i, x in enumerate(s.columns) if x.unique}
+            parent_name = s.name
+        else:
+            parent = self.tables.get(ref_table.lower())
+            if parent is None:
+                raise SQLError(f"La columna {s.name}.{c.name} referencia la tabla {ref_table!r}, que no existe")
+            names = [x["name"] for x in parent.columns]
+            types = [x["type"] for x in parent.columns]
+            pk = parent.pk
+            unique = {ix["columns"][0] for ix in parent.indexes if ix["unique"] and len(ix["columns"]) == 1}
+            parent_name = parent.name
+        if ref_col is None:
+            if pk is None:
+                raise SQLError(f"La tabla {parent_name} no tiene llave primaria: indique la columna, REFERENCES {parent_name}(columna)")
+            pos = pk
+        else:
+            low = [n.lower() for n in names]
+            if ref_col.lower() not in low:
+                raise SQLError(f"La tabla {parent_name} no tiene la columna {ref_col!r}")
+            pos = low.index(ref_col.lower())
+        if pos != pk and pos not in unique:
+            raise SQLError(f"La columna referenciada {parent_name}.{names[pos]} debe ser PRIMARY KEY o UNIQUE")
+        if types[pos] != c.type:
+            raise SQLError(f"La columna {s.name}.{c.name} es {c.type} y {parent_name}.{names[pos]} es {types[pos]}: "
+                           "una clave foránea debe tener el mismo tipo que la columna referenciada")
+        return {"table": parent_name, "column": names[pos]}
+
+    # ------------------------------------------------------------------ claves foráneas
+    def _parent_has(self, parent: Table, pos: int, value: Any) -> bool:
+        self._fk_checks += 1
+        if pos == parent.pk:
+            return BTree(self.pager, parent.root).get((value,)) is not None
+        ix = next(ix for ix in parent.indexes if ix["unique"] and ix["columns"] == [pos])
+        return next(iter(BTree(self.pager, ix["root"]).scan_prefix((value,))), None) is not None
+
+    def _check_fk_out(self, table: Table, row: tuple) -> None:
+        """Cada valor de una columna con REFERENCES debe existir en la tabla referenciada."""
+        for i, c in enumerate(table.columns):
+            ref = c.get("references")
+            if ref is None or row[i] is None:
+                continue
+            parent = self.table(ref["table"])
+            pos = parent.col_index(ref["column"])
+            if not self._parent_has(parent, pos, row[i]):
+                raise SQLError(f"Clave foránea violada: {table.name}.{c['name']} = {row[i]!r} no existe en "
+                               f"{parent.name}({ref['column']})")
+
+    def _check_fk_in(self, table: Table, old_rows: list[tuple], verb: str) -> None:
+        """Ninguna fila de otra tabla puede quedar apuntando a un valor que ya no existe (RESTRICT)."""
+        for child in self.tables.values():
+            for ci, c in enumerate(child.columns):
+                ref = c.get("references")
+                if ref is None or ref["table"].lower() != table.name.lower():
+                    continue
+                pos = table.col_index(ref["column"])
+                for v in {r[pos] for r in old_rows if r[pos] is not None}:
+                    if self._parent_has(table, pos, v):  # el valor sigue existiendo (p. ej. un UPDATE que no lo cambió)
+                        continue
+                    if self._child_uses(child, ci, v):
+                        raise SQLError(f"No se puede {verb} {table.name}({ref['column']}) = {v!r}: "
+                                       f"{child.name}.{c['name']} todavía lo referencia")
+
+    def _child_uses(self, child: Table, pos: int, value: Any) -> bool:
+        self._fk_checks += 1
+        ix = next((ix for ix in child.indexes if ix["columns"][0] == pos), None)
+        if pos == child.pk:
+            return BTree(self.pager, child.root).get((value,)) is not None
+        if ix is not None:
+            return next(iter(BTree(self.pager, ix["root"]).scan_prefix((value,))), None) is not None
+        return any(row[pos] == value for _, row in self._scan_table(child))
+
+    def _fk_step(self, plan: list[Step], table: Table) -> None:
+        if self._fk_checks:
+            plan.append(Step("fk_check", table.name, reason=f"se hicieron {_plural_es(self._fk_checks, 'búsqueda')} para "
+                             "comprobar que ninguna clave foránea apunte a una fila inexistente"))
 
     def _create_index(self, s: CreateIndex) -> Result:
         table = self.table(s.table)
@@ -687,6 +775,12 @@ class Database:
             if s.if_exists:
                 return Result(message=f"La tabla {s.name} no existía")
             raise SQLError(f"La tabla {s.name!r} no existe")
+        for child in self.tables.values():
+            if child.name.lower() == s.name.lower():
+                continue
+            for c in child.columns:
+                if c.get("references", {}).get("table", "").lower() == s.name.lower():
+                    raise SQLError(f"No se puede eliminar la tabla {s.name}: {child.name}.{c['name']} la referencia")
         table = self.tables.pop(s.name.lower())
         self.catalog.delete((s.name.lower(),))
         freed = BTree(self.pager, table.root).drop()
@@ -828,10 +922,12 @@ class Database:
                     raise SQLError("VALUES solo admite valores constantes")
                 row[i] = self._coerce(table, i, ev.ev(e, ()))
             self._store_row(table, row)
+            self._check_fk_out(table, tuple(row))
         n = len(s.rows)
-        return Result(message=f"{n} fila{'s' if n != 1 else ''} insertada{'s' if n != 1 else ''}", rowcount=n,
-                      plan=[Step("insert", table.name, reason=f"{n} fila(s) nuevas en el árbol de la tabla y en "
-                                 f"{len(table.indexes)} índice(s)")])
+        plan = [Step("insert", table.name, reason=f"{n} fila(s) nuevas en el árbol de la tabla y en "
+                     f"{len(table.indexes)} índice(s)")]
+        self._fk_step(plan, table)
+        return Result(message=f"{n} fila{'s' if n != 1 else ''} insertada{'s' if n != 1 else ''}", rowcount=n, plan=plan)
 
     def _targets(self, table: Table, where, params: tuple, plan: list[Step]) -> list[tuple[tuple, tuple]]:
         scope = Scope([(table.name, table)])
@@ -864,8 +960,12 @@ class Database:
             self._remove_row(table, key, row)
         for new in new_rows:
             self._store_row(table, new)
+        for new in new_rows:
+            self._check_fk_out(table, tuple(new))
+        self._check_fk_in(table, [r for _, r in targets], "modificar")
         n = len(targets)
         plan.append(Step("update", table.name, reason=f"{n} fila(s) modificadas"))
+        self._fk_step(plan, table)
         return Result(message=f"{n} fila{'s' if n != 1 else ''} actualizada{'s' if n != 1 else ''}", rowcount=n, plan=plan)
 
     def _delete(self, s: Delete, params: tuple) -> Result:
@@ -874,8 +974,10 @@ class Database:
         targets = self._targets(table, s.where, params, plan)
         for key, row in targets:
             self._remove_row(table, key, row)
+        self._check_fk_in(table, [r for _, r in targets], "borrar")
         n = len(targets)
         plan.append(Step("delete", table.name, reason=f"{n} fila(s) borradas"))
+        self._fk_step(plan, table)
         return Result(message=f"{n} fila{'s' if n != 1 else ''} borrada{'s' if n != 1 else ''}", rowcount=n, plan=plan)
 
     # ------------------------------------------------------------------ planificador: una tabla
@@ -1345,6 +1447,10 @@ class Database:
             if s.having is not None and not truthy(gev.ev(s.having, rep)):
                 continue
             yield (tuple(gev.ev(e, rep) for e, _ in items), tuple(gev.ev(x, rep) for k, x, _ in order if k == "expr"))
+
+
+def _plural_es(n: int, word: str) -> str:
+    return f"{n} {word}{'s' if n != 1 else ''}"
 
 
 def _is_source_col(scope: Scope, col: Col) -> bool:
