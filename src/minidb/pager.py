@@ -43,6 +43,7 @@ class Pager:
         self.wal = None  # se conecta desde storage.wal cuando el archivo está en disco
         self._cache: OrderedDict[int, bytearray] = OrderedDict()
         self._dirty: set[int] = set()
+        self.nodes: dict[int, object] = {}  # nodos ya decodificados por el árbol B+ (se invalidan al escribir)
         if self.path == ":memory:":
             self.file = io.BytesIO()
             nuevo = True
@@ -96,6 +97,7 @@ class Pager:
         if len(data) != PAGE_SIZE:
             raise ValueError("Una página debe medir exactamente PAGE_SIZE bytes")
         self._dirty.add(page_no)  # antes de _put: una página sucia nunca se expulsa
+        self.nodes.pop(page_no, None)
         self._put(page_no, bytearray(data))
 
     def allocate(self) -> int:
@@ -114,6 +116,7 @@ class Pager:
             if victima is None:
                 break
             del self._cache[victima]
+            self.nodes.pop(victima, None)
 
     @property
     def dirty_pages(self) -> int:
@@ -140,9 +143,19 @@ class Pager:
     def rollback(self) -> None:
         for page_no in self._dirty:
             self._cache.pop(page_no, None)
+            self.nodes.pop(page_no, None)
+        self._dirty.clear()
+        self._load_header()
+
+    def reload(self) -> None:
+        """Olvida la caché y vuelve a leer el encabezado (tras una recuperación)."""
+        self._cache.clear()
+        self.nodes.clear()
         self._dirty.clear()
         self._load_header()
 
     def close(self) -> None:
+        if self.wal is not None:
+            self.wal.close()
         if not self.file.closed:
             self.file.close()
