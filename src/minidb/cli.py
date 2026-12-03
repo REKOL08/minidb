@@ -69,7 +69,7 @@ class Shell:
         else:
             self.say(r.message)
         explained = r.statement == "Explain"
-        if r.plan and (explained or (self.explain and r.plan[-1].kind not in ("insert",))):
+        if r.plan and (explained or (self.explain and not any(st.kind == "insert" for st in r.plan))):
             self.say()
             self.say(r.explain())
 
@@ -117,6 +117,8 @@ class Shell:
         cols = []
         for i, c in enumerate(t.columns):
             extra = " PRIMARY KEY" if i == t.pk else (" NOT NULL" if c["not_null"] else "")
+            if c.get("references"):
+                extra += f" REFERENCES {c['references']['table']}({c['references']['column']})"
             cols.append(f"  {c['name']} {c['type']}{extra}")
         lines = [f"CREATE TABLE {t.name} (\n" + ",\n".join(cols) + "\n);"]
         for ix in t.indexes:
