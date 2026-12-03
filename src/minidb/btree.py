@@ -11,9 +11,15 @@
   llaves prestadas a un hermano. Si la raíz queda con un solo hijo, ese hijo
   sube a la raíz y el árbol pierde un nivel.
 
+- Una entrada que no cabe en un cuarto de página (por ejemplo, una fila con un texto largo) guarda en la
+  hoja solo el inicio del valor y un puntero a una cadena de páginas de desbordamiento (*overflow*) con
+  el resto. En la página, el bit alto del largo marca esas entradas.
+
 Página de un nodo:
     hoja:    [1][n:H][siguiente:I] + n x (llave codificada, largo:H, valor)
     interno: [2][n:H][hijo0:I]     + n x (llave codificada, hijo:I)
+Entrada desbordada (largo con el bit 0x8000): [largo total:I][primera página:I] + inicio del valor
+Página de desbordamiento: [siguiente:I][bytes:H] + trozo del valor
 """
 
 from __future__ import annotations
@@ -31,11 +37,28 @@ LEAF, INTERNAL = 1, 2
 _HEAD = struct.Struct("<BHI")
 MAX_ENTRY = PAGE_SIZE // 4  # garantiza que un nodo dividido siempre quepa en dos páginas
 MIN_FILL = PAGE_SIZE // 4  # por debajo de este llenado un nodo pide llaves prestadas a un hermano
+OVERFLOW_FLAG = 0x8000
+OVERFLOW_PREFIX = 100  # bytes del valor que se quedan en la hoja
+_OVF_STUB = struct.Struct("<II")  # largo total, primera página de la cadena
+_OVF_PAGE = struct.Struct("<IH")  # siguiente página, bytes útiles
+OVERFLOW_CHUNK = PAGE_SIZE - _OVF_PAGE.size
 MERGE_FILL = PAGE_SIZE // 2  # por debajo de este llenado un nodo intenta fusionarse con un vecino si caben juntos
 
 
 class DuplicateKeyError(KeyError):
     pass
+
+
+class Overflow(bytes):
+    """Valor guardado en la hoja cuando la entrada se desborda: largo total, primera página e inicio."""
+
+    @property
+    def total(self) -> int:
+        return _OVF_STUB.unpack_from(self)[0]
+
+    @property
+    def first_page(self) -> int:
+        return _OVF_STUB.unpack_from(self)[1]
 
 
 @lru_cache(maxsize=1 << 16)
@@ -70,7 +93,7 @@ class Node:
         if self.is_leaf:
             out += _HEAD.pack(LEAF, len(self.keys), self.next_leaf)
             for k, v in zip(self.keys, self.values):
-                out += encode(k) + struct.pack("<H", len(v)) + v
+                out += encode(k) + struct.pack("<H", len(v) | (OVERFLOW_FLAG if isinstance(v, Overflow) else 0)) + v
         else:
             out += _HEAD.pack(INTERNAL, len(self.keys), self.children[0])
             for k, c in zip(self.keys, self.children[1:]):
@@ -92,8 +115,11 @@ class Node:
                 k, off = decode(page, off)
                 (length,) = struct.unpack_from("<H", page, off)
                 off += 2
+                spilled = bool(length & OVERFLOW_FLAG)
+                length &= ~OVERFLOW_FLAG
+                raw = bytes(page[off:off + length])
                 node.keys.append(k)
-                node.values.append(bytes(page[off:off + length]))
+                node.values.append(Overflow(raw) if spilled else raw)
                 off += length
         else:
             node.children.append(ptr)
@@ -148,7 +174,7 @@ class BTree:
         _, leaf = self._find_leaf(key)
         i = bisect.bisect_left(leaf.keys, sort_key(key), key=sort_key)
         if i < len(leaf.keys) and leaf.keys[i] == key:
-            return leaf.values[i]
+            return self._value(leaf.values[i])
         return None
 
     def scan(self, start: tuple | None = None, end: tuple | None = None,
@@ -167,7 +193,7 @@ class BTree:
                     ks = sort_key(k[:len(end)])
                     if ks > end_key or (ks == end_key and not include_end):
                         return
-                yield k, leaf.values[i]
+                yield k, self._value(leaf.values[i])
                 i += 1
             if not leaf.next_leaf:
                 return
@@ -188,7 +214,11 @@ class BTree:
             page_no = pending.pop()
             out.append(page_no)
             node = self._load(page_no)
-            if not node.is_leaf:
+            if node.is_leaf:
+                for v in node.values:
+                    if isinstance(v, Overflow):
+                        out.extend(self._chain(v))
+            else:
                 pending.extend(node.children)
         return out
 
@@ -208,7 +238,7 @@ class BTree:
 
     def shape(self) -> dict:
         """Forma del árbol: altura, hojas, nodos internos, entradas y llenado promedio de las páginas."""
-        stats = {"height": self.height(), "leaves": 0, "internal": 0, "entries": 0}
+        stats = {"height": self.height(), "leaves": 0, "internal": 0, "entries": 0, "overflow": 0}
         used = 0
         pending = [self.root]
         while pending:
@@ -217,16 +247,59 @@ class BTree:
             if node.is_leaf:
                 stats["leaves"] += 1
                 stats["entries"] += len(node.keys)
+                stats["overflow"] += sum(len(self._chain(v)) for v in node.values if isinstance(v, Overflow))
             else:
                 stats["internal"] += 1
                 pending.extend(node.children)
         stats["fill"] = 100 * used / ((stats["leaves"] + stats["internal"]) * PAGE_SIZE)
         return stats
 
+    # ------------------------------------------------------------------ desbordamiento
+    def _value(self, v: bytes) -> bytes:
+        """El valor completo de una entrada: si se desbordó, se reúne leyendo su cadena de páginas."""
+        if not isinstance(v, Overflow):
+            return v
+        out = bytearray(v[_OVF_STUB.size:])
+        page_no = v.first_page
+        while page_no:
+            page = self.pager.read(page_no)
+            page_no, n = _OVF_PAGE.unpack_from(page)
+            out += page[_OVF_PAGE.size:_OVF_PAGE.size + n]
+        if len(out) != v.total:
+            raise ValueError("Cadena de desbordamiento dañada")
+        return bytes(out)
+
+    def _chain(self, v: Overflow) -> list[int]:
+        pages, page_no = [], v.first_page
+        while page_no:
+            pages.append(page_no)
+            page_no = _OVF_PAGE.unpack_from(self.pager.read(page_no))[0]
+        return pages
+
+    def _spill(self, value: bytes) -> Overflow:
+        """Guarda el resto del valor en páginas de desbordamiento y devuelve lo que queda en la hoja."""
+        rest = value[OVERFLOW_PREFIX:]
+        chunks = [rest[i:i + OVERFLOW_CHUNK] for i in range(0, len(rest), OVERFLOW_CHUNK)]
+        pages = [self.pager.allocate() for _ in chunks]
+        for n, (page_no, chunk) in enumerate(zip(pages, chunks)):
+            nxt = pages[n + 1] if n + 1 < len(pages) else 0
+            self.pager.write(page_no, (_OVF_PAGE.pack(nxt, len(chunk)) + chunk).ljust(PAGE_SIZE, b"\0"))
+        return Overflow(_OVF_STUB.pack(len(value), pages[0]) + value[:OVERFLOW_PREFIX])
+
+    def _release(self, v: bytes) -> None:
+        if isinstance(v, Overflow):
+            for page_no in self._chain(v):
+                self.pager.free(page_no)
+
     # ------------------------------------------------------------------ inserción
     def insert(self, key: tuple, value: bytes, replace: bool = False) -> None:
-        if len(encode(key)) + len(value) + 2 > MAX_ENTRY:
-            raise ValueError(f"La fila es demasiado grande (máximo {MAX_ENTRY} bytes por fila)")
+        klen = len(encode(key))
+        if klen + len(value) + 2 > MAX_ENTRY:
+            if klen + 2 + _OVF_STUB.size + OVERFLOW_PREFIX > MAX_ENTRY:
+                raise ValueError(f"La llave es demasiado grande (máximo unos {MAX_ENTRY - 110} bytes por llave)")
+            if not replace and self.get(key) is not None:
+                raise DuplicateKeyError(key)  # antes de reservar páginas para la cadena
+            value = self._spill(value)
         split = self._insert(self.root, key, value, replace)
         if split is None:
             return
@@ -244,7 +317,9 @@ class BTree:
             i = bisect.bisect_left(node.keys, sk, key=sort_key)
             if i < len(node.keys) and node.keys[i] == key:
                 if not replace:
+                    self._release(value)
                     raise DuplicateKeyError(key)
+                self._release(node.values[i])
                 node.values[i] = value
             else:
                 node.keys.insert(i, key)
@@ -298,7 +373,7 @@ class BTree:
             if i >= len(node.keys) or node.keys[i] != key:
                 return False, False
             del node.keys[i]
-            del node.values[i]
+            self._release(node.values.pop(i))
             self._store(page_no, node)
             return True, node.size() < MERGE_FILL
         idx = self._child_index(node, key)
